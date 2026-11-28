@@ -1,0 +1,11 @@
+{
+  "scripts": {
+    "test": "playwright test",
+    "test:adii": "playwright test src/tests/BusinessPartnerADII.spec.ts",
+    "test:report": "playwright show-report"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.1",
+    "typescript": "^7.0.2"
+  }
+}
