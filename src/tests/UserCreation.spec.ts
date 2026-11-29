@@ -41,10 +41,10 @@ test.describe('User Creation (data driven)', () => {
       // Unique per row and per run (the app rejects duplicate login IDs)
       const unique = `${Date.now().toString().slice(-6)}${index}`;
       const newUser = {
-        loginId: `AUTO${unique}`,
-        password: 'Test1234',
-        firstName: 'Auto',
-        lastName: `User${unique}`,
+        loginId: `VATSY${unique}`,
+        password: 'test1234',
+        firstName: 'Vatsal',
+        lastName: `THALA${unique}`,
         employeeCode: `E${unique}`,
         email: `auto${unique}@example.com`,
         externalUserCode: `X${unique}`,

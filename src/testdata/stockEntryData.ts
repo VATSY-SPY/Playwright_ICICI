@@ -41,7 +41,7 @@ export function createStockEntryData(runId: string, tellerLoginId: string): Stoc
         quantity: '100000',
         consignmentRefNo: `C${referenceRunId}A000000000`,
         indentRefNo: `I${referenceRunId}A0000`,
-        remarks: `Playwright AddStock ${runId}`,
+        remarks: `Vatsy AddStock ${runId}`,
       },
     },
     transferOutToTeller: {
@@ -54,7 +54,7 @@ export function createStockEntryData(runId: string, tellerLoginId: string): Stoc
         quantity: '10000',
         consignmentRefNo: `T${referenceRunId}B000000000`,
         indentRefNo: `J${referenceRunId}B0000`,
-        remarks: `Playwright Teller Transfer ${runId}`,
+        remarks: `Vatsy Teller Transfer ${runId}`,
       },
     },
   };
