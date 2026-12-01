@@ -1,4 +1,4 @@
-import { type Frame, type FrameLocator, type Locator, type Page } from 'playwright/test';
+import { type Dialog, type Frame, type FrameLocator, type Locator, type Page } from 'playwright/test';
 
 /** A place a form control can live: the content frame or a frame nested inside it. */
 type Scope = { description: string; scope: Frame | FrameLocator };
@@ -839,28 +839,44 @@ export class BusinessPartnerFFMC {
   }
 
   async authorizePendingEntry(partnerName: string) {
-    // The grid row that holds both the partner name and its Authorize link
-    // (.last() = innermost match if the grid is nested in a layout table row)
-    const row = this.contentFrame
-      .locator("tr")
-      .filter({ has: this.contentFrame.getByRole("cell", { name: partnerName, exact: true }) })
-      .filter({ has: this.contentFrame.getByRole("link", { name: "Authorize", exact: true }) })
+    const partnerCell = this.contentFrame
+      .getByRole("cell", { name: partnerName, exact: true })
+      .filter({ visible: true })
       .last();
-    const dialogHandled = this.page
-      .waitForEvent("dialog", { timeout: 10000 })
-      .then(async (dialog) => {
+    await partnerCell.waitFor({ state: "visible", timeout: 15000 });
+
+    const row = partnerCell.locator("xpath=ancestor::tr[1]");
+    const authorizeLink = row
+      .getByRole("link", { name: "Authorize", exact: true })
+      .filter({ visible: true })
+      .first();
+    await authorizeLink.waitFor({ state: "visible", timeout: 10000 });
+
+    let dialogHandled: Promise<void> | undefined;
+    let dialogError: Error | undefined;
+    const handleDialog = (dialog: Dialog) => {
+      dialogHandled = (async () => {
         const message = dialog.message();
         const type = dialog.type();
-        await dialog.accept();
         if (type !== "confirm" || !/authoriz/i.test(message)) {
-          throw new Error(`Unexpected authorization dialog: ${message}`);
+          await dialog.dismiss();
+          dialogError = new Error(`Unexpected authorization dialog: ${message}`);
+          return;
         }
+        await dialog.accept();
+      })().catch((error: unknown) => {
+        dialogError = error instanceof Error ? error : new Error(String(error));
       });
+    };
 
-    await Promise.all([
-      row.getByRole("link", { name: "Authorize", exact: true }).click(),
-      dialogHandled,
-    ]);
+    this.page.on("dialog", handleDialog);
+    try {
+      await authorizeLink.click();
+      await dialogHandled;
+      if (dialogError) throw dialogError;
+    } finally {
+      this.page.off("dialog", handleDialog);
+    }
   }
 
   async logout() {

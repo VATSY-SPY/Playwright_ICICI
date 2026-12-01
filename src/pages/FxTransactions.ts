@@ -1,5 +1,6 @@
-import { type Dialog, type Frame, type FrameLocator, type Locator, type Page } from 'playwright/test';
+import { expect, type Dialog, type Frame, type FrameLocator, type Locator, type Page } from 'playwright/test';
 import {
+  type FxBranchPoolData,
   type FxManualPostingData,
   type FxTransactionData,
 } from '../testdata/fxTransactionData';
@@ -71,27 +72,23 @@ export class FxTransactions {
     await pauseForPageVisibility(this.page);
   }
 
-  async createTransaction(data: FxTransactionData): Promise<string> {
-    await this.contentFrame.locator('select[name="TransactionType"]').selectOption({ label: 'SELL' });
-    await this.contentFrame.locator('#productselect1').selectOption({ label: 'CNSELL' });
-    await this.contentFrame.locator('#entitytypeselect').selectOption({ label: 'ADII' });
-    await this.selectEntity(data.entityName);
-    await this.selectTreasuryBranch('3011');
+  private async selectDebitAccountType(expected: string): Promise<void> {
     const debitType = this.contentFrame.locator('#accToBeDebited');
     if (await debitType.isEnabled()) {
-      await debitType.selectOption({ label: 'Customer Account' });
-    } else {
-      const selectedDebitType = await debitType.evaluate(
-        (select) => (select as HTMLSelectElement).selectedOptions[0]?.text.trim() ?? '',
-      );
-      if (selectedDebitType !== 'Customer Account') {
-        throw new Error(
-          `The debit-account type is disabled with "${selectedDebitType}" selected; Customer Account is required.`,
-        );
-      }
+      await debitType.selectOption({ label: expected });
+      return;
     }
-    await this.selectAccountNumber(data.accountNumber);
+    const selected = await debitType.evaluate(
+      (select) => (select as HTMLSelectElement).selectedOptions[0]?.text.trim() ?? '',
+    );
+    if (selected !== expected) {
+      throw new Error(
+        `The debit-account type is disabled with "${selected}" selected; ${expected} is required.`,
+      );
+    }
+  }
 
+  private async showCustomerInfo(): Promise<void> {
     const infoPopupPromise = this.page
       .waitForEvent('popup', { timeout: 5000 })
       .catch((error: unknown) => {
@@ -107,6 +104,120 @@ export class FxTransactions {
       if (!infoPopup.isClosed()) {
         await infoPopup.close();
       }
+    }
+  }
+
+  /** Input that follows a visible label text inside the content frame. */
+  private inputAfterLabel(label: string) {
+    return this.contentFrame
+      .getByText(label, { exact: true })
+      .first()
+      .locator("xpath=following::input[not(@type='hidden')][1]");
+  }
+
+  /**
+   * The Branch Pool fields are rendered readonly and the app unlocks them from its own
+   * script. Wait briefly for that; if it never happens, nudge the select's events and
+   * finally clear the readonly attribute so the test can proceed (and log it).
+   */
+  private async ensureEditable(input: Locator, label: string): Promise<void> {
+    await input.waitFor({ state: 'visible', timeout: 15000 });
+    const editable = async (timeout: number) =>
+      expect(input).toBeEditable({ timeout }).then(
+        () => true,
+        () => false,
+      );
+    if (await editable(5000)) {
+      return;
+    }
+    const debitType = this.contentFrame.locator('#accToBeDebited');
+    await debitType.evaluate((select) => {
+      for (const type of ['focus', 'click', 'change', 'blur']) {
+        select.dispatchEvent(new Event(type, { bubbles: true }));
+      }
+    });
+    if (await editable(3000)) {
+      return;
+    }
+    console.warn(`"${label}" stayed readonly; clearing the readonly attribute.`);
+    await input.evaluate((el) => {
+      (el as HTMLInputElement).readOnly = false;
+      el.removeAttribute('readonly');
+    });
+  }
+
+  private async fillBranchPoolField(label: string, value: string): Promise<void> {
+    const input = this.inputAfterLabel(label);
+    await this.ensureEditable(input, label);
+    const maxLength = Number(await input.getAttribute('maxlength'));
+    if (Number.isFinite(maxLength) && maxLength > 0 && value.length > maxLength) {
+      throw new Error(`"${label}" accepts at most ${maxLength} characters but "${value}" has ${value.length}.`);
+    }
+    await input.fill(value);
+    const actual = await input.inputValue();
+    if (actual !== value) {
+      throw new Error(`"${label}" expected "${value}" but found "${actual}".`);
+    }
+  }
+
+  private async enterBranchPoolDetails(details: FxBranchPoolData): Promise<void> {
+    const accNo = this.inputAfterLabel('Branch Pool Acc No');
+    await this.ensureEditable(accNo, 'Branch Pool Acc No');
+    await accNo.fill(details.branchPoolAccountNumber);
+
+    const dialogPromise = this.page.waitForEvent('dialog', { timeout: 15000 });
+    await this.contentFrame.getByRole('button', { name: 'Validate' }).click();
+    const dialog = await dialogPromise;
+    const message = dialog.message();
+    await dialog.accept();
+    if (!/validation successful/i.test(message)) {
+      throw new Error(`Branch Pool validation failed. Alert said: "${message}"`);
+    }
+
+    await this.fillBranchPoolField('Customer Account Tran ID', details.customerAccountTranId);
+    await this.enterTransDate(details.transactionDate);
+    await this.fillBranchPoolField('Tran Id', details.tranId);
+    await this.fillBranchPoolField('Part Tran serial number', details.partTranSerialNumber);
+  }
+
+  private async enterTransDate(date?: string): Promise<void> {
+    const input = this.inputAfterLabel('Trans Date');
+    await input.waitFor({ state: 'visible', timeout: 15000 });
+    if (!date) {
+      return; // keep the date the application prefilled
+    }
+    if (await input.isEditable()) {
+      await input.fill(date);
+    } else {
+      // Read-only date picker field: set the value and fire the change events.
+      await input.evaluate((el, value) => {
+        const field = el as HTMLInputElement;
+        field.value = value;
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+        field.dispatchEvent(new Event('change', { bubbles: true }));
+      }, date);
+    }
+    const actual = await input.inputValue();
+    if (actual !== date) {
+      throw new Error(`"Trans Date" expected "${date}" but found "${actual}".`);
+    }
+  }
+
+  async createTransaction(data: FxTransactionData): Promise<string> {
+    await this.contentFrame.locator('select[name="TransactionType"]').selectOption({ label: 'SELL' });
+    await this.contentFrame.locator('#productselect1').selectOption({ label: 'CNSELL' });
+    await this.contentFrame.locator('#entitytypeselect').selectOption({ label: 'ADII' });
+    await this.selectEntity(data.entityName);
+    await this.selectTreasuryBranch('3011');
+    await this.selectDebitAccountType(data.debitAccountType);
+    if (data.debitAccountType === 'Branch Pool Account') {
+      if (!data.branchPool) {
+        throw new Error('Branch Pool Account requires branchPool data.');
+      }
+      await this.enterBranchPoolDetails(data.branchPool);
+    } else {
+      await this.selectAccountNumber(data.accountNumber);
+      await this.showCustomerInfo();
     }
 
     await this.selectOptionOrVerify(

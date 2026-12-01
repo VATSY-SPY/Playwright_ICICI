@@ -1,0 +1,7 @@
+run,scenario,bpType,customer,duration,period,monitoringLimitAmount,thresholdLimit
+Y,Corporate - Yearly,Corporate - Corp,C16628843,Yearly,Jan-Dec,50000,10
+Y,Corporate - Daily,Corporate - Corp,C16628843,Daily,,50000,
+Y,FFMC - Yearly,FFMC - FFMC,FFMC51155,Yearly,Feb-Jan,25000,10
+Y,FFMC - Daily,FFMC - FFMC,FFMC51155,Daily,,25000,10
+Y,ADII - Daily,ADII - AuthorizedDealerII,AD19751,Yearly,Mar-Feb,100000,20
+Y,ADII - Daily,ADII - AuthorizedDealerII,AD19751,Daily,,100000,20

@@ -2,8 +2,10 @@ import { test, expect, type BrowserContext, type Page } from 'playwright/test';
 import { FxTransactions } from '../pages/FxTransactions';
 import { Loginpage } from '../pages/Loginpage';
 import {
+  createFxBranchPoolTransactionData,
   createFxManualPostingData,
   createFxTransactionData,
+  type FxTransactionData,
 } from '../testdata/fxTransactionData';
 
 const NODE_PROCESS = (globalThis as typeof globalThis & {
@@ -30,6 +32,14 @@ const CHECKER_USER = ENV.DEALPRO_CHECKER_USER ?? '';
 const CHECKER_PASS = ENV.DEALPRO_CHECKER_PASS ?? '';
 const FX_DATA_CONFIGURED = Boolean(
   ENV.FX_ENTITY_NAME && ENV.FX_ACCOUNT_NUMBER && ENV.FX_ORDER_REFERENCE,
+);
+const FX_BRANCH_POOL_CONFIGURED = Boolean(
+  ENV.FX_ENTITY_NAME &&
+    (ENV.FX_BRANCH_POOL_ORDER_REFERENCE || ENV.FX_ORDER_REFERENCE) &&
+    ENV.FX_BRANCH_POOL_ACC_NO &&
+    ENV.FX_CUSTOMER_ACCOUNT_TRAN_ID &&
+    ENV.FX_TRAN_ID &&
+    ENV.FX_PART_TRAN_SERIAL_NUMBER,
 );
 const RUN_FX_TRANSACTION_TEST = ENV.RUN_FX_TRANSACTION_TEST === 'true';
 
@@ -59,20 +69,10 @@ async function login(context: BrowserContext, username: string, password: string
 }
 
 test.describe('FX transaction maker/checker flow', () => {
-  test.skip(
-    !RUN_FX_TRANSACTION_TEST ||
-      !MAKER_USER ||
-      !MAKER_PASS ||
-      !CHECKER_USER ||
-      !CHECKER_PASS ||
-      !FX_DATA_CONFIGURED,
-    'Set RUN_FX_TRANSACTION_TEST=true, maker/checker credentials, FX_ENTITY_NAME, FX_ACCOUNT_NUMBER, and FX_ORDER_REFERENCE to run this live-transaction test',
-  );
+  const BASE_READY =
+    RUN_FX_TRANSACTION_TEST && MAKER_USER && MAKER_PASS && CHECKER_USER && CHECKER_PASS;
 
-  test('maker submits and checker authorizes a SELL CNSELL transaction', async ({ context }) => {
-    test.setTimeout(300_000);
-    const transactionData = createFxTransactionData(ENV);
-
+  async function runMakerChecker(context: BrowserContext, transactionData: FxTransactionData) {
     const makerPage = await login(context, MAKER_USER, MAKER_PASS);
     const maker = new FxTransactions(makerPage);
     await maker.openTransactions();
@@ -98,5 +98,23 @@ test.describe('FX transaction maker/checker flow', () => {
         }
       }
     }
+  }
+
+  test('maker submits and checker authorizes a SELL CNSELL transaction (Customer Account)', async ({ context }) => {
+    test.skip(
+      !BASE_READY || !FX_DATA_CONFIGURED,
+      'Set RUN_FX_TRANSACTION_TEST=true, maker/checker credentials, FX_ENTITY_NAME, FX_ACCOUNT_NUMBER, and FX_ORDER_REFERENCE to run this live-transaction test',
+    );
+    test.setTimeout(300_000);
+    await runMakerChecker(context, createFxTransactionData(ENV));
+  });
+
+  test('maker submits and checker authorizes a SELL CNSELL transaction (Branch Pool Account)', async ({ context }) => {
+    test.skip(
+      !BASE_READY || !FX_BRANCH_POOL_CONFIGURED,
+      'Set RUN_FX_TRANSACTION_TEST=true, maker/checker credentials, FX_ENTITY_NAME, FX_BRANCH_POOL_ACC_NO, FX_CUSTOMER_ACCOUNT_TRAN_ID, FX_TRAN_ID, FX_PART_TRAN_SERIAL_NUMBER and an order reference to run the Branch Pool test',
+    );
+    test.setTimeout(300_000);
+    await runMakerChecker(context, createFxBranchPoolTransactionData(ENV));
   });
 });

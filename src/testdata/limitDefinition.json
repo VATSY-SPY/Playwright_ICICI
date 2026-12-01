@@ -1,0 +1,17 @@
+[
+{
+    "scenario": "FFMC - Yearly",
+    "bpType": "FFMC - FFMC",
+    "customer": "FFMC51154",
+    "duration": "Yearly",
+    "period": "Jan-Dec",
+    "monitoringLimitAmount": "25000"
+  },
+  {
+    "scenario": "FFMC - Daily",
+    "bpType": "FFMC - FFMC",
+    "customer": "FFMC51154",
+    "duration": "Daily",
+    "monitoringLimitAmount": "25000"
+  }
+]
