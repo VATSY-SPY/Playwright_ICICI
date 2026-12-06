@@ -1,0 +1,3 @@
+indentTo,consignmentType,supplierCode,locationName,consignmentRef,customerFilter,customerCode,bankBranchFilter,bankBranch,ccy,ccyValue,denomination,amount,nostro
+Client,New Consignment,TEST-SUPPLIER,Test City,,Test Customer,TEST-CUSTOMER,TEST-BRANCH,TEST-BRANCH,SGD,,1,100,NOSTRO
+Client,New Consignment,TEST-SUPPLIER-2,Test City 2,,Test Customer,TEST-CUSTOMER,TEST-BRANCH,TEST-BRANCH,THB,,1,100,Non-NOSTRO

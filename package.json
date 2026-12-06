@@ -1,7 +1,13 @@
 {
   "scripts": {
     "test": "playwright test",
+    "indent": "playwright test src/tests/indent.spec.ts",
     "test:adii": "playwright test src/tests/BusinessPartnerADII.spec.ts",
+    "test:indent": "playwright test src/tests/indent.spec.ts",
+    "test:indent:headed": "playwright test src/tests/indent.spec.ts --headed",
+    "test:indent:headed:creation": "set START_FROM_STAGE=creation&& playwright test src/tests/indent.spec.ts --headed",
+    "test:indent:pending": "set START_FROM_STAGE=pending_entries&& playwright test src/tests/indent.spec.ts",
+    "test:indent:headed:pending": "set START_FROM_STAGE=pending_entries&& playwright test src/tests/indent.spec.ts --headed",
     "test:report": "playwright show-report"
   },
   "devDependencies": {
