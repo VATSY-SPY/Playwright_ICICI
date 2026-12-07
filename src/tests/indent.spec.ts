@@ -594,6 +594,23 @@ function scenarioResumePlan(
   throw new Error(`Scenario resume is not implemented for stage "${stage}".`);
 }
 
+const REJECTED_BY_BRANCH_TAB = 'Indents Rejected By Branch';
+
+/** The maker action (Custom Clearance form or Mark as ...) that the last checker Reject before `upTo` turned down. */
+const rejectedMakerStep = (steps: Step[], upTo: number): Step | undefined => {
+  const before = steps.slice(0, upTo < 0 ? steps.length : upTo);
+  const rejectAt = before.map(s => s.kind === 'checker' && s.decision === 'reject').lastIndexOf(true);
+  if (rejectAt < 0) return undefined;
+  return before.slice(0, rejectAt).reverse().find(s => s.kind === 'clearance' || s.kind === 'mark');
+};
+
+/** Delayed / Cancelled are marked by the dealer, so the dealer is the maker whose rejection is accepted. */
+const isDealerAction = (step?: Step): boolean => step?.kind === 'mark' && step.action !== 'Inwarded';
+
+/** True for the "page / context / browser has been closed" errors the DealPro window produces when it closes itself. */
+const isClosedPageError = (error: unknown): boolean =>
+  /Target page, context or browser has been closed|has been closed/i.test(String(error));
+
 const describeStep = (step: Step): string => {
   switch (step.kind) {
     case 'create': return 'Dealer creates and submits the indent';
@@ -690,6 +707,7 @@ test.describe('Treasury Indent workflow scenarios', () => {
       lastTab: '',
       pendingTab: '', // tab where the maker just submitted something: its Pending Entries are checked first
       queueBefore: [] as string[],
+      clearanceJustSubmitted: false, // the next checker step has a Pending Entry to authorize: it must find it
     };
     if (START_FROM_STAGE !== 'creation') {
       console.log(`${scenario.id}: resuming from ${START_FROM_STAGE} with ${run.indentRef}`);
@@ -795,6 +813,7 @@ test.describe('Treasury Indent workflow scenarios', () => {
           );
           if (consignment !== '(not shown)') run.consignmentRef = consignment;
           run.pendingTab = TAB.inProcess;
+          run.clearanceJustSubmitted = true;
           return;
         }
         case 'mark': {
@@ -815,7 +834,13 @@ test.describe('Treasury Indent workflow scenarios', () => {
           await useSession(creator);
           // A freshly submitted entry can take a while to be listed: look again before giving up.
           // Follow-up authorizations that may well have nothing pending are tried once, so they cost seconds.
-          const tries = step.optional ? (run.pendingTab ? 2 : 1) : 3;
+          // The Custom Clearance form the maker has just submitted always leaves a Pending Entry in Indents In Process:
+          // that authorization is NOT optional, whatever the scenario says. Skipping it silently leaves the indent
+          // un-authorized and the next step (Mark as Delayed ...) then fails with "No row found" in another tab.
+          const mustBePending = run.clearanceJustSubmitted;
+          run.clearanceJustSubmitted = false;
+          const optional = step.optional && !mustBePending;
+          const tries = optional ? (run.pendingTab ? 2 : 1) : 3;
           // What the maker just submitted waits in Pending Entries of the tab it was submitted in: look there
           // first, and only then in the other candidate tabs.
           const tabs = run.pendingTab
@@ -823,7 +848,7 @@ test.describe('Treasury Indent workflow scenarios', () => {
             : step.tabs;
           // After a maker submit, wait in that tab's Pending Entries until the record is listed (up to 90s;
           // 20s for follow-up authorizations that may have nothing pending) before looking in any other tab.
-          const waitFirstMs = run.pendingTab ? (step.optional ? 20_000 : 90_000) : 0;
+          const waitFirstMs = run.pendingTab ? (optional ? 20_000 : 90_000) : 0;
           for (let tryNo = 1; ; tryNo++) {
             try {
               run.lastTab = await indent.checkerDecision(run.indentRef, step.decision, tabs, waitFirstMs);
@@ -832,9 +857,16 @@ test.describe('Treasury Indent workflow scenarios', () => {
             } catch (error) {
               if (!(error instanceof RecordNotFoundError)) throw error;
               if (tryNo >= tries) {
-                if (step.optional) {
+                if (optional) {
                   trail.push(`nothing pending (${error.message.slice(0, 100)})`);
                   return;
+                }
+                if (mustBePending) {
+                  const where = await indent.locateIndent(run.indentRef).catch(e => `could not locate it (${String(e).slice(0, 120)})`);
+                  throw new RecordNotFoundError(
+                    `The Custom Clearance form was submitted but "${run.indentRef}" has no Pending Entry to authorize ` +
+                    `(is the form really saved? Did the app refuse it?). ${error.message} | Where the indent is: ${where}`,
+                  );
                 }
                 throw error;
               }
@@ -843,16 +875,44 @@ test.describe('Treasury Indent workflow scenarios', () => {
           }
         }
         case 'acceptRejection': {
-          await useSession(manager);
-          for (let tryNo = 1; ; tryNo++) {
-            try {
-              run.lastTab = await indent.acceptRejection(run.indentRef, step.tabs);
+          // The maker of the rejected action accepts the rejection: the dealer for Mark as Delayed / Cancelled,
+          // the manager for the Custom Clearance form. The other one is tried as a fallback.
+          const dealerMade = isDealerAction(rejectedMakerStep(scenario.steps, scenario.steps.indexOf(step)));
+          const makers = dealerMade ? [dealer, manager] : [manager, dealer];
+          let lastError: unknown;
+          const answers: string[] = []; // what each user saw, so the failure says more than the last attempt
+          for (let tryNo = 1; tryNo <= 2; tryNo++) {
+            for (const user of makers) {
+              await useSession(user);
+              try {
+                run.lastTab = await indent.acceptRejection(run.indentRef, step.tabs);
+                return;
+              } catch (error) {
+                if (!(error instanceof RecordNotFoundError)) throw error;
+                lastError = error;
+                if (tryNo === 1) answers.push(`${user.loginId}: ${error.message.slice(0, 300)}`);
+              }
+            }
+            await wait(8_000);
+          }
+          // After a Destination Authorization-Indent Reject the indent already shows in "Indents Rejected By Branch" >
+          // Authorized Entries for the dealer, which is where the scenario ends. If there is no Rejected Entries row to
+          // accept but the indent is already in that final list, there is nothing left to accept: carry on, the final
+          // check of the scenario still has to find it.
+          const finalList = scenario.steps.find(item =>
+            item.kind === 'expect' && item.tabs.includes(REJECTED_BY_BRANCH_TAB) && item.list === LIST.authorized);
+          if (finalList?.kind === 'expect') {
+            await useSession(dealer);
+            const already = await indent.findIndentIn(run.indentRef, [REJECTED_BY_BRANCH_TAB], LIST.authorized, 0, true)
+              .then(() => true, () => false);
+            if (already) {
+              trail.push(`no Rejected Entries row to accept; already in ${REJECTED_BY_BRANCH_TAB} Authorized Entries`);
+              console.log(`${run.indentRef}: nothing to accept in Rejected Entries; it is already in ${REJECTED_BY_BRANCH_TAB} > Authorized Entries.`);
               return;
-            } catch (error) {
-              if (!(error instanceof RecordNotFoundError) || tryNo >= 2) throw error;
-              await wait(8_000);
             }
           }
+          const detail = answers.length ? ` | Seen by each user: ${answers.join(' || ')}` : '';
+          throw new RecordNotFoundError(`${lastError instanceof Error ? lastError.message : String(lastError)}${detail}`);
         }
         case 'destination': {
           await useSession(creator);
@@ -887,20 +947,36 @@ test.describe('Treasury Indent workflow scenarios', () => {
         case 'expect': {
           // Dealer Queue rejections show in the Indent tab (checker / dealer); rejected and terminated entries of
           // the other tabs are the maker's; everything else is looked up as the checker first.
-          const users = step.tabs.includes(TAB.indent)
+          // Rejected Entries of a Delayed / Cancelled action belong to the dealer, who made it.
+          const dealerMade = isDealerAction(rejectedMakerStep(scenario.steps, scenario.steps.indexOf(step)));
+          const users = step.tabs.includes(REJECTED_BY_BRANCH_TAB)
+            ? [dealer]
+            : step.tabs.includes(TAB.indent)
             ? [creator, dealer]
             : step.list === LIST.rejected || step.list === LIST.terminated
-              ? [manager, creator]
-              : [creator, manager];
+              ? (dealerMade ? [dealer, manager, creator] : [manager, creator, ...(dealer.password ? [dealer] : [])])
+              : [creator, manager, ...(dealerMade ? [dealer] : [])];
           let lastError: unknown;
           for (let tryNo = 1; tryNo <= 3; tryNo++) {
             for (const user of users) {
-              await useSession(user);
               try {
-                run.lastTab = await indent.findIndentIn(run.indentRef, step.tabs, step.list);
+                await useSession(user);
+                // Rejected Entries: look quickly in each candidate tab first (the entry may not be in the first tab, and a
+                // patient search there costs ~100s); only the last round searches each tab patiently.
+                run.lastTab = await indent.findIndentIn(
+                  run.indentRef, step.tabs, step.list, 0, step.list === LIST.rejected && tryNo < 3,
+                );
                 trail.push(`found in ${run.lastTab} as ${user.loginId}`);
                 return;
               } catch (error) {
+                if (isClosedPageError(error)) {
+                  // The DealPro window closed itself (it does this after Accept Rejection): log in again and retry.
+                  trail.push(`window closed while looking as ${user.loginId}; logging in again`);
+                  sessionUser = undefined;
+                  await Promise.all(context.pages().map(openPage => openPage.close().catch(() => undefined)));
+                  lastError = error;
+                  continue;
+                }
                 if (!(error instanceof RecordNotFoundError)) throw error;
                 lastError = error;
               }
@@ -928,7 +1004,17 @@ test.describe('Treasury Indent workflow scenarios', () => {
         });
       }
 
-      for (const [index, step] of resumePlan.steps.entries()) {
+      // After a Destination Authorization-Indent Reject the indent does not go to Indents Cancelled: it shows in
+      // "Indents Rejected By Branch" for the dealer (NSDEALER1), who can then Mark as Cancelled. So the
+      // "is in Indents Cancelled" check of such a scenario looks there instead.
+      const rejectedAtDestination = scenario.steps.some(item => item.kind === 'destination' && item.decision === 'reject');
+      const adjustStep = (item: Step): Step =>
+        rejectedAtDestination && item.kind === 'expect' && item.tabs.some(tab => /Indents Cancelled/i.test(tab))
+          ? { ...item, tabs: [REJECTED_BY_BRANCH_TAB], list: undefined, label: `Indent is in ${REJECTED_BY_BRANCH_TAB}` }
+          : item;
+
+      for (const [index, rawStep] of resumePlan.steps.entries()) {
+        const step = adjustStep(rawStep);
         const label = `${index + 1}. ${describeStep(step)}`;
         await test.step(label, async () => {
           const dialogsAtStart = dialogs.length;

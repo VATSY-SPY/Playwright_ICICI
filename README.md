@@ -39,6 +39,8 @@ SCENARIO_FILTER=NEW-CLIENT-0[1-3]
 SCENARIO_GROUP=NEW-CLIENT
 ```
 
+`SCENARIO_FILTER` is a regular expression. To run scenarios 10–14, use `NEW-CLIENT-1[0-4]`; to run all 14 New Client scenarios, use `NEW-CLIENT-(0[1-9]|1[0-4])`. Keep `SCENARIO_GROUP=NEW-CLIENT` for either selection.
+
 Do not use a Consignment Ref No in `START_INDENT_REFS`. For `creation`, scenario tests create their own indents and do not need existing indent references. Scenarios that cannot continue from the configured stage fail with an explanation.
 
 These workflows submit changes to DealPro records, including delayed and cancelled statuses. Use only authorized test records in a non-production environment.

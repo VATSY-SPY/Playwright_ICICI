@@ -94,15 +94,24 @@ const PENDING_INWARD_FROM_DELAYED = [TAB.delayed, TAB.clearance, TAB.inwarded];
 const start: Step[] = [create, dqAccept];
 // ... and its Custom Clearance form is filled and authorized: it now sits in the Custom Clearance tab.
 const clearedAndAuthorized: Step[] = [clearanceForm, authorize(TAB.inProcess)];
-/** Checker reject -> Rejected Entries -> Maker Accept Rejection -> Indent Terminated Entries. */
-function terminatedFlow(tabs: string[]): Step[] {
+
+/** Checker reject -> Rejected Entries -> Maker Accept Rejection -> then the given final check. */
+function rejectedFlow(tabs: string[], finalCheck: Step): Step[] {
   return [
     reject(...tabs),
     expectIn('Indent is listed in Rejected Entries', tabs, LIST.rejected),
     acceptRejection(...tabs),
-    expectIn('Indent is listed in Terminated Entries', [TAB.terminated, ...tabs], LIST.terminated),
+    finalCheck,
   ];
 }
+
+/** Accepting the rejection of an Indents In Process action puts the indent back in Indents In Process. */
+const backInProcessAuthorized = expectIn('Indent is back in Indents In Process, Authorized Entries', [TAB.inProcess], LIST.authorized);
+const backInProcess = expectIn('Indent is back in Indents In Process', [TAB.inProcess]);
+/** Accepting the rejection of a Custom Clearance action puts the indent back in Custom Clearance, Authorized Entries. */
+const backInClearance = expectIn('Indent is back in Custom Clearance, Authorized Entries', [TAB.clearance], LIST.authorized);
+/** After a rejected Mark as Inwarded of a delayed indent it is back where Mark as Inwarded can be done again. */
+const backToMarkInwarded = expectIn('Indent is back where it can be Marked as Inwarded', IN_DELAYED, LIST.authorized);
 
 /** The 14 scenarios of the sheet, identical for every group. */
 const SCENARIOS: Array<{ number: number; text: string; steps: Step[] }> = [
@@ -168,67 +177,61 @@ const SCENARIOS: Array<{ number: number; text: string; steps: Step[] }> = [
   },
   {
     number: 7,
-    text: 'Indent in Process - Custom Clearance - Pending Entries - Checker Reject - Rejected Entries - Maker Accept Rejection - Indent Terminated Entries',
-    steps: [...start, clearanceForm, ...terminatedFlow([TAB.inProcess])],
+    text: 'Indent in Process - Custom Clearance - Pending Entries - Checker Reject - Rejected Entries - Maker Accept Rejection - Indent in Process - Authorized Entries',
+    steps: [...start, clearanceForm, ...rejectedFlow([TAB.inProcess], backInProcessAuthorized)],
   },
   {
     number: 8,
-    text: 'Indent in Process - Mark as Delayed - Pending Entries - Checker Reject - Rejected Entries - Maker Accept Rejection - Indent Terminated Entries',
-    steps: [...start, mark('Delayed', ...IN_IIP), ...terminatedFlow(PENDING_AFTER_IIP)],
+    text: 'Indent in Process - Mark as Delayed - Pending Entries - Checker Reject - Rejected Entries - Maker Accept Rejection - Indent in Process',
+    steps: [...start, mark('Delayed', ...IN_IIP), ...rejectedFlow(PENDING_AFTER_IIP, backInProcess)],
   },
   {
     number: 9,
-    text: 'Indent in Process - Mark as Cancelled - Pending Entries - Checker Reject - Rejected Entries - Maker Accept Rejection - Indent Terminated Entries',
-    steps: [...start, mark('Cancelled', ...IN_IIP), ...terminatedFlow(PENDING_AFTER_IIP)],
+    text: 'Indent in Process - Mark as Cancelled - Pending Entries - Checker Reject - Rejected Entries - Maker Accept Rejection - Indent in Process',
+    steps: [...start, mark('Cancelled', ...IN_IIP), ...rejectedFlow(PENDING_AFTER_IIP, backInProcess)],
   },
   {
     number: 10,
-    text: 'Indent in Process - Custom Clearance - Mark as inward - Pending Entries - Checker Reject - Rejected Entries - Maker Accept Rejection - Indent Terminated Entries',
+    text: 'Indent in Process - Custom Clearance - Mark as inward - Pending Entries - Checker Reject - Rejected Entries - Maker Accept Rejection - Custom Clearance',
     steps: [
       ...start, ...clearedAndAuthorized,
-      mark('Inwarded', ...IN_CC), ...terminatedFlow(PENDING_INWARD_FROM_CC),
+      mark('Inwarded', ...IN_CC), ...rejectedFlow(PENDING_INWARD_FROM_CC, backInClearance),
     ],
   },
   {
     number: 11,
-    text: 'Indent in Process - Custom Clearance - Mark as Delayed - Pending Entries - Checker Reject - Rejected Entries - Maker Accept Rejection - Indent Terminated Entries',
+    text: 'Indent in Process - Custom Clearance - Mark as Delayed - Pending Entries - Checker Reject - Rejected Entries - Maker Accept Rejection - Custom Clearance',
     steps: [
       ...start, ...clearedAndAuthorized,
-      mark('Delayed', ...IN_CC), ...terminatedFlow(PENDING_AFTER_CC),
+      mark('Delayed', ...IN_CC), ...rejectedFlow(PENDING_AFTER_CC, backInClearance),
     ],
   },
   {
     number: 12,
-    text: 'Indent in Process - Custom Clearance - Mark as Cancelled - Pending Entries - Checker Reject - Rejected Entries - Maker Accept Rejection - Indent Terminated Entries',
+    text: 'Indent in Process - Custom Clearance - Mark as Cancelled - Pending Entries - Checker Reject - Rejected Entries - Maker Accept Rejection - Custom Clearance',
     steps: [
       ...start, ...clearedAndAuthorized,
-      mark('Cancelled', ...IN_CC), ...terminatedFlow([TAB.clearance, TAB.cancelled, TAB.inwarded]),
+      mark('Cancelled', ...IN_CC), ...rejectedFlow([TAB.clearance, TAB.cancelled, TAB.inwarded], backInClearance),
     ],
   },
   {
     number: 13,
-    text: 'Indent in Process - Custom Clearance - Mark as Delayed - Mark as inwarded - Pending Entries - Checker Reject - Rejected Entries - Maker Accept Rejection - Indent Terminated Entries',
+    text: 'Indent in Process - Custom Clearance - Mark as Delayed - Mark as inwarded - Pending Entries - Checker Reject - Rejected Entries - Maker Accept Rejection - Mark as inwarded',
     steps: [
       ...start, ...clearedAndAuthorized,
       mark('Delayed', ...IN_CC), authorize(...PENDING_AFTER_CC),
-      mark('Inwarded', ...IN_DELAYED), ...terminatedFlow(PENDING_INWARD_FROM_DELAYED),
+      mark('Inwarded', ...IN_DELAYED), ...rejectedFlow(PENDING_INWARD_FROM_DELAYED, backToMarkInwarded),
     ],
   },
   {
     number: 14,
-    text: "Indent in Process - Custom Clearance - Mark as Delayed - Mark as inwarded - Destination authorization - Reject - Rejected Entries - Maker Accept Rejection - 'Indent Rejected by Branch' tab Authorized Entries",
+    text: "Indent in Process - Custom Clearance - Mark as Delayed - Mark as inwarded - Destination authorization - Reject - 'Indent Rejected by Branch' tab Authorized Entries",
     steps: [
       ...start, ...clearedAndAuthorized,
       mark('Delayed', ...IN_CC), authorize(...PENDING_AFTER_CC),
       mark('Inwarded', ...IN_DELAYED), authorize(...PENDING_INWARD_FROM_DELAYED), authorize(TAB.inwarded),
       destination('reject'),
-      expectIn(
-        'Indent is listed in Rejected Entries',
-        [TAB.rejectedByBranch, TAB.inwarded, TAB.clearance, TAB.delayed],
-        LIST.rejected,
-      ),
-      acceptRejection(TAB.rejectedByBranch, TAB.inwarded, TAB.clearance, TAB.delayed),
-      authorize(TAB.rejectedByBranch),
+      // A rejected destination goes straight to the dealer's 'Indents Rejected By Branch' tab, Authorized Entries.
       expectIn("Indent is in the 'Indents Rejected By Branch' tab, Authorized Entries", [TAB.rejectedByBranch], LIST.authorized),
     ],
   },

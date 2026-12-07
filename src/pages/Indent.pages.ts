@@ -17,6 +17,14 @@ export class RecordNotFoundError extends Error {
   }
 }
 
+/** Thrown when Authorize was clicked but the record stayed in Pending Entries (the app said "success" and did nothing). */
+export class AuthorizeNotAppliedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AuthorizeNotAppliedError';
+  }
+}
+
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -77,7 +85,7 @@ export class DealProBase {
    * Returns a log of what happened. It does not depend on the window staying open, and it does NOT prove
    * success: the caller has to check the list afterwards.
    */
-  async clickAndWaitForServer(control: Locator, what: string, expectSuccess = false): Promise<string> {
+  async clickAndWaitForServer(control: Locator, what: string, expectSuccess = false, doneAfter?: RegExp): Promise<string> {
     let succeeded = false;
     let successAt = 0;
     const context = this.page.context();
@@ -100,8 +108,12 @@ export class DealProBase {
       pending.add(r);
       note(`${r.method()} ${r.url()}`);
     };
+    // doneAfter (optional): the action is over once a request with this URL has finished, whatever else the page
+    // keeps requesting in the background (used where the "quiet period" never comes and the wait ran to 60s).
+    let doneAt = 0;
     const onFinished = (r: Request): void => {
       if (pending.delete(r)) note(`finished ${r.url()}`);
+      if (doneAfter && !doneAt && doneAfter.test(r.url())) doneAt = Date.now();
     };
     const onFailed = (r: Request): void => {
       if (pending.delete(r)) note(`FAILED (${r.failure()?.errorText}) ${r.url()}`);
@@ -130,6 +142,7 @@ export class DealProBase {
         if (await this.clickOkButton()) note('clicked an OK button on the screen');
         const idle = Date.now() - last;
         if (this.page.isClosed() && idle > 5_000) break;
+        if (doneAt && Date.now() - doneAt > 2_000) break;
         // The success message is the end of the action: do not wait for background requests any longer.
         if (succeeded && Date.now() - successAt > 3_000) break;
         // Success popup seen: move on soon. Not seen: allow a while for it, then move on anyway.
@@ -182,7 +195,14 @@ export class DealProBase {
         for (const frame of openPage.frames()) {
           if (frame.isDetached()) continue;
           let box = namedBox(frame);
-          if (isPopup && !(await box.isVisible().catch(() => false))) box = frame.locator('textarea:visible').first();
+          if (!(await box.isVisible().catch(() => false))) {
+            // Popup window, or an in-page "Reject Reason" layer whose textarea has no name / id: take the
+            // visible textarea, but only on a popup or when the frame itself shows a Reason / Remark label.
+            const anyBox = frame.locator('textarea:visible').first();
+            const labelled = isPopup || /reject\s*reason|\breason\b|\bremarks?\b/i
+              .test(await frame.locator('body').innerText({ timeout: 1_000 }).catch(() => ''));
+            if (labelled && (await anyBox.isVisible().catch(() => false))) box = anyBox;
+          }
           if (!(await box.isVisible().catch(() => false))) continue;
           if ((await box.inputValue().catch(() => 'x')).trim()) continue; // already has text
           if (!(await box.fill(TEST_REMARK, { timeout: 3_000 }).then(() => true, () => false))) continue;
@@ -212,10 +232,10 @@ export class DealProBase {
    * clickAndWaitForServer for actions that may ask for a remark. A window that opens and is still open after
    * the action means the app wants more than a remark: the error shows what that window says.
    */
-  async clickAndAnswerRemarks(control: Locator, what: string, expectSuccess = false, row?: Locator): Promise<string> {
+  async clickAndAnswerRemarks(control: Locator, what: string, expectSuccess = false, row?: Locator, doneAfter?: RegExp): Promise<string> {
     if (row) await this.fillRowRemarks(row);
     const pagesBefore = new Set(this.page.context().pages());
-    const work = this.clickAndWaitForServer(control, what, expectSuccess);
+    const work = this.clickAndWaitForServer(control, what, expectSuccess, doneAfter);
     const answered = await this.answerRemarksPrompt().catch(() => false);
     const report = await work;
     for (const openPage of this.page.context().pages()) {
@@ -312,6 +332,73 @@ export class DealProBase {
     return day > 15 ? cells.last() : cells.first();
   }
 
+  /** Step the open inline calendar (tcal) forward / back until it shows the month of `target`. */
+  async moveCalendarToMonth(scope: Frame, target: Date): Promise<void> {
+    const months = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+    const calendar = (await scope.locator('#tcal').count()) > 0 ? scope.locator('#tcal').first() : scope.locator('body');
+    const shown = async (): Promise<{ year: number; month: number } | undefined> => {
+      const text = (await calendar.innerText({ timeout: 3_000 }).catch(() => '')).replace(/\s+/g, ' ');
+      const match = text.match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\W{0,3}(\d{4})\b/i);
+      return match ? { month: months.indexOf(match[1].toLowerCase()), year: Number(match[2]) } : undefined;
+    };
+    for (let step = 0; step < 24; step++) {
+      const current = await shown();
+      if (!current) return; // header not readable: leave the calendar as it is
+      const diff = (target.getFullYear() - current.year) * 12 + (target.getMonth() - current.month);
+      if (diff === 0) return;
+      const kind = diff > 0 ? 'Next' : 'Prev';
+      const control = calendar.locator(
+        `#tcal${kind}Month, [id*="${kind}Month" i], [class*="${kind}Month" i], ` +
+        `[title*="${diff > 0 ? 'next' : 'prev'}" i][title*="month" i], [alt*="${diff > 0 ? 'next' : 'prev'}" i][alt*="month" i]`,
+      ).first();
+      if (!(await control.isVisible().catch(() => false))) {
+        const html = (await calendar.evaluate(el => el.outerHTML).catch(() => '')).slice(0, 600);
+        throw new Error(`The calendar shows ${months[current.month]} ${current.year} and has no ${kind} Month control. Calendar HTML: ${html}`);
+      }
+      await control.click();
+    }
+  }
+
+  /** The grid's "Page [n] Of m" selector: the visible select whose options are all numbers (undefined when none). */
+  async pageSelectOf(frame: Frame): Promise<Locator | undefined> {
+    const selects = frame.locator('select:visible');
+    const count = await selects.count().catch(() => 0);
+    for (let i = 0; i < count; i++) {
+      const select = selects.nth(i);
+      const options = await select.locator('option').allInnerTexts().catch(() => [] as string[]);
+      if (options.length > 0 && options.every(text => /^\s*\d+\s*$/.test(text))) return select;
+    }
+    return undefined;
+  }
+
+  /** Select page 1 when the grid sits on another page. True when it had to change page. */
+  async resetToFirstPage(frame: Frame): Promise<boolean> {
+    const select = await this.pageSelectOf(frame);
+    if (!select) return false;
+    const first = ((await select.locator('option').first().innerText().catch(() => '1')) || '1').trim();
+    const current = (await select.locator('option:checked').innerText().catch(() => first)).trim();
+    if (current === first) return false;
+    await select.selectOption({ index: 0 }).catch(() => undefined);
+    return true;
+  }
+
+  /** Walk the grid's pages (every tab / list that pages) until a row containing `ref` shows. True when found. */
+  protected async findRowOnOtherPages(scope: Frame | FrameLocator, ref: string): Promise<boolean> {
+    if (!('isDetached' in scope) || scope.isDetached()) return false;
+    const select = await this.pageSelectOf(scope);
+    if (!select) return false;
+    const pages = await select.locator('option').count().catch(() => 0);
+    for (let index = 0; index < pages; index++) {
+      if (scope.isDetached()) return false;
+      await select.selectOption({ index }).catch(() => undefined);
+      await this.page.waitForLoadState('networkidle', { timeout: 3_000 }).catch(() => undefined);
+      if (await this.rowFor(scope, ref).isVisible().catch(() => false)) return true;
+      if (await this.rowAppears(scope, ref, 2_000, false).catch(() => false)) return true;
+      if (!(await this.pageSelectOf(scope))) return false; // the grid was redrawn without a pager
+    }
+    return false;
+  }
+
   async pickDate(openIcon: Locator, scope: Page | Frame | FrameLocator, day: number): Promise<void> {
     await openIcon.click();
     await this.dayCell(scope, day).click();
@@ -330,7 +417,7 @@ export class DealProBase {
    * After a search: true when a grid row containing `ref` shows up, false when the grid says
    * "No Records Found" / "No data found" (checked twice to avoid mistaking a stale grid for the result).
    */
-  async rowAppears(scope: Frame | FrameLocator, ref: string, timeout = 30_000): Promise<boolean> {
+  async rowAppears(scope: Frame | FrameLocator, ref: string, timeout = 30_000, scanPages = true): Promise<boolean> {
     const row = this.rowFor(scope, ref);
     const empty = scope.getByText(/No Records? Found|No data found/i).first();
     const deadline = Date.now() + timeout;
@@ -343,13 +430,13 @@ export class DealProBase {
       if (await row.isVisible().catch(() => false)) return true;
       if (await empty.isVisible().catch(() => false)) {
         emptySince ||= Date.now();
-        if (Date.now() - emptySince > 2_000) return false;
+        if (Date.now() - emptySince > 2_000) return scanPages ? this.findRowOnOtherPages(scope, ref) : false;
       } else {
         emptySince = 0;
       }
       await this.page.waitForTimeout(300);
     }
-    return false;
+    return scanPages ? this.findRowOnOtherPages(scope, ref) : false;
   }
 
   /**
@@ -445,6 +532,12 @@ export class DealProBase {
         fr => input(fr).or(link(fr)).or(toggle(fr)),
         `the ${label} filter, its search link or the "show filters" toggle`,
       );
+      // The list remembers the page it was left on ("Page 2 Of 2"). A filtered search then asks for page 2 of a
+      // one-page result and the grid says "No Records Found" although the record exists: start from page 1.
+      if (await this.resetToFirstPage(frame)) {
+        await this.page.waitForLoadState('networkidle', { timeout: 5_000 }).catch(() => undefined);
+        continue;
+      }
       if (await toggle(frame).isVisible().catch(() => false)) {
         await toggle(frame).click();
         await input(frame).or(link(frame)).filter({ visible: true }).first()
@@ -493,6 +586,12 @@ export class DealProBase {
       }
       await fetchData().click().catch(() => undefined);
       found = await this.rowAppears(frame, ref);
+    }
+    if (!found && (await this.resetToFirstPage(frame))) {
+      // The grid was left on a page that the filtered result does not have: ask again from page 1.
+      await this.page.waitForLoadState('networkidle', { timeout: 5_000 }).catch(() => undefined);
+      await fetchData().click().catch(() => undefined);
+      found = await this.rowAppears(frame, ref, 10_000);
     }
     if (!found) {
       throw new RecordNotFoundError(`No row found for ${label} "${ref}" (grid shows No Records Found).`);
@@ -1028,6 +1127,11 @@ export class IndentPage extends DealProBase {
       await fetchData().click().catch(() => undefined);
       found = await this.rowAppears(searchFrame, ref);
     }
+    if (!found && (await this.resetToFirstPage(searchFrame))) {
+      await this.page.waitForLoadState('networkidle', { timeout: 5_000 }).catch(() => undefined);
+      await fetchData().click().catch(() => undefined);
+      found = await this.rowAppears(searchFrame, ref, 10_000);
+    }
     if (!found) {
       throw new RecordNotFoundError(
         `No Pending Entry found for Indent Ref No "${ref}" (grid shows No Records Found; it may already be authorized).`,
@@ -1134,20 +1238,34 @@ export class IndentPage extends DealProBase {
       .or(row.locator('a[title*="Authori" i], a:has(img[title*="Authori" i]), a:has(img[alt*="Authori" i])'))
       .first();
     await this.requireControl(authorize, `No Authorize control found for indent "${indentRef}".`);
-    // Sometimes the confirm popup appears and is accepted but no request follows (the grid was refreshing under
-    // the click). No success popup and the row still listed = nothing happened: click again (max 3 clicks).
-    let report = '';
+    // The app answers "Authorized Record Sucessfully" even when the record is not really authorized (it then stays in
+    // Pending Entries, and the later steps fail far away with "No row found"). So a click only counts when the row
+    // has LEFT Pending Entries. Still listed = nothing happened (grid refreshing under the click, stale version, or
+    // "Record was not authorized due to which error occurred"): look again on a fresh list and click again.
+    const reports: string[] = [];
     for (let attempt = 1; attempt <= 3; attempt++) {
-      report = await this.clickAndWaitForServer(authorize, `Authorize of indent "${indentRef}"`, true);
-      if (!report.includes('NO success popup was seen')) return report;
+      const report = await this.clickAndWaitForServer(authorize, `Authorize of indent "${indentRef}"`, true);
+      reports.push(`click ${attempt}: ${report.slice(0, 400)}`);
       if (this.page.isClosed()) return report;
-      await sleep(1_500);
-      const stillListed = await row.isVisible().catch(() => false);
-      if (!stillListed) return report; // the list reloaded without the row: it went through
-      console.log(`Authorize of indent "${indentRef}": no success message and the row is still listed (click ${attempt} of 3).`);
-      if (!(await authorize.isVisible().catch(() => false))) return report;
+      const gone = await expect(row).toBeHidden({ timeout: 10_000 }).then(() => true, () => false);
+      if (gone) return report;
+      if (/not\s+authori[sz]ed|error occurred/i.test(report)) {
+        console.log(`Authorize of indent "${indentRef}": the app refused it (click ${attempt} of 3).`);
+      } else {
+        console.log(`Authorize of indent "${indentRef}": the row is still in Pending Entries (click ${attempt} of 3).`);
+      }
+      await this.page.waitForLoadState('networkidle', { timeout: 5_000 }).catch(() => undefined);
+      if (attempt < 3) {
+        // Reload the list so the Authorize link carries the record's current version.
+        await this.searchIndent(indentRef, true).catch(() => undefined);
+        if (!(await authorize.isVisible().catch(() => false))) return report; // gone after the reload: it went through
+        await sleep(2_000);
+      }
     }
-    return report;
+    throw new AuthorizeNotAppliedError(
+      `Indent "${indentRef}" is still in Pending Entries after 3 Authorize clicks, so it was NOT authorized ` +
+      `(app messages: ${reports.join(' || ')}). Check whether this user is allowed to authorize it (maker-checker).`,
+    );
   }
 
   async authorizeFirst(): Promise<void> {
@@ -1397,6 +1515,11 @@ export class IndentPage extends DealProBase {
       await selector.selectOption(wanted.value);
       await this.page.waitForLoadState('networkidle', { timeout: 2_000 }).catch(() => undefined);
     }
+    // A list opened on "Page 2 Of 2" hides the first page's records: always start from page 1.
+    const listFrame = await this.findFrame(fr => fr.locator('#slt_country'), 'the list selector', 5_000).catch(() => undefined);
+    if (listFrame && (await this.resetToFirstPage(listFrame))) {
+      await this.page.waitForLoadState('networkidle', { timeout: 3_000 }).catch(() => undefined);
+    }
     return wanted.text;
   }
 
@@ -1411,7 +1534,7 @@ export class IndentPage extends DealProBase {
    * A tab that does not exist, has no such list or does not list the indent is skipped; if none lists it a
    * RecordNotFoundError says what each tab answered.
    */
-  async findIndentIn(indentRef: string, tabs: string[], list?: RegExp, waitFirstMs = 0): Promise<string> {
+  async findIndentIn(indentRef: string, tabs: string[], list?: RegExp, waitFirstMs = 0, quickAll = false): Promise<string> {
     const answers: string[] = [];
     for (const [index, tab] of tabs.entries()) {
       // The first tab is the one where the record is expected (callers put it first). With waitFirstMs the
@@ -1422,8 +1545,25 @@ export class IndentPage extends DealProBase {
         try {
           await this.openTab(tab);
           if (list) await this.selectEntryList(list);
-          await this.searchInOpenTab(tab, indentRef, index > 0);
-          return tab;
+          try {
+            await this.searchInOpenTab(tab, indentRef, index > 0 || quickAll);
+            return tab;
+          } catch (miss) {
+            // No list was asked for: the record may sit in another list of this tab (Pending / Authorized /
+            // Rejected / Terminated ...), e.g. a cancellation that is listed under Authorized or Pending Entries.
+            if (!(miss instanceof RecordNotFoundError)) throw miss;
+            // The Indent Ref No filter can answer "No Records Found" for a record that is in the list (seen when the
+            // list has several pages): look at the unfiltered list, page by page, before giving up on this tab.
+            if (await this.findInUnfilteredList(tab, indentRef, list)) {
+              console.log(`"${indentRef}" was not returned by the filter but is listed in ${tab}; using the list.`);
+              return tab;
+            }
+            if (list) throw miss;
+            const where = await this.searchOtherLists(tab, indentRef);
+            if (!where) throw miss;
+            console.log(`"${indentRef}" is listed in ${tab} under "${where}".`);
+            return tab;
+          }
         } catch (error) {
           if (!(error instanceof RecordNotFoundError) || Date.now() >= deadline) {
             answers.push(`${tab}: ${(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
@@ -1437,6 +1577,41 @@ export class IndentPage extends DealProBase {
     throw new RecordNotFoundError(
       `"${indentRef}" was not found in ${tabs.join(' / ') || 'any tab'}${list ? ` (list ${list})` : ''}. ${answers.join(' | ')}`,
     );
+  }
+
+  /** Reopen the tab (and list), clear any filter by reloading it, and walk its pages for the indent. */
+  private async findInUnfilteredList(tab: string, indentRef: string, list?: RegExp): Promise<boolean> {
+    try {
+      await this.openTab(tab);
+      if (list) await this.selectEntryList(list);
+      const frame = await this.findFrame(fr => fr.locator('#slt_country'), 'the list of this tab', 8_000);
+      await this.resetToFirstPage(frame);
+      await this.page.waitForLoadState('networkidle', { timeout: 3_000 }).catch(() => undefined);
+      if (await this.rowFor(frame, indentRef).isVisible().catch(() => false)) return true;
+      return await this.findRowOnOtherPages(frame, indentRef);
+    } catch (error) {
+      console.log(`Looking through the unfiltered ${tab} list failed: ${String(error).split('\n')[0].slice(0, 200)}`);
+      return false; // this is only a fallback: the caller reports the original "not found"
+    }
+  }
+
+  /** Search every other entry list of the open tab for the indent. Returns the list's name, or undefined. */
+  private async searchOtherLists(tab: string, indentRef: string): Promise<string | undefined> {
+    const selector = this.tabList.locator('#slt_country');
+    if (!(await selector.waitFor({ state: 'attached', timeout: 3_000 }).then(() => true, () => false))) return undefined;
+    const labels = (await selector.locator('option').allInnerTexts().catch(() => [] as string[]))
+      .map(text => text.replace(/\s+/g, ' ').trim()).filter(Boolean);
+    const current = (await selector.locator('option:checked').innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+    for (const label of labels.filter(text => text !== current)) {
+      try {
+        await this.selectEntryList(new RegExp(`^\\s*${escapeRegExp(label)}\\s*$`, 'i'));
+        await this.searchInOpenTab(tab, indentRef, true);
+        return label;
+      } catch (error) {
+        if (!(error instanceof RecordNotFoundError)) throw error;
+      }
+    }
+    return undefined;
   }
 
   /** Tick a record's checkbox and make sure the tick survived a grid refresh. */
@@ -1460,18 +1635,32 @@ export class IndentPage extends DealProBase {
   ): Promise<string> {
     const answers: string[] = [];
     for (const tab of tabs) {
-      const row = this.rowFor(this.tabList, indentRef);
-      const checkbox = row.getByRole('checkbox').first();
-      const button = this.tabList.getByRole('button', { name: new RegExp(`^\\s*Mark\\s+as\\s+${action}\\s*$`, 'i') }).first();
-      try {
-        await this.openTab(tab);
-        await this.searchInOpenTab(tab, indentRef);
-        await this.requireControl(checkbox, `No checkbox for indent "${indentRef}" in ${tab}.`);
-        await this.requireControl(button, `No "Mark as ${action}" button in ${tab}.`);
-      } catch (error) {
-        answers.push(`${tab}: ${(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
-        continue;
+      let row: Locator | undefined;
+      let checkbox: Locator | undefined;
+      let button: Locator | undefined;
+      // Checker authorization can move the row out of the tab's default list.
+      for (const list of [undefined, /^\s*Authorized Entries\s*$/i]) {
+        const listLabel = list ? 'Authorized Entries' : 'current list';
+        try {
+          await this.openTab(tab);
+          if (list) await this.selectEntryList(list);
+          await this.searchInOpenTab(tab, indentRef);
+          const foundRow = this.rowFor(this.tabList, indentRef);
+          const rowCheckbox = foundRow.getByRole('checkbox').first();
+          const markButton = this.tabList
+            .getByRole('button', { name: new RegExp(`^\\s*Mark\\s+as\\s+${action}\\s*$`, 'i') })
+            .first();
+          await this.requireControl(rowCheckbox, `No checkbox for indent "${indentRef}" in ${tab}.`);
+          await this.requireControl(markButton, `No "Mark as ${action}" button in ${tab}.`);
+          row = foundRow;
+          checkbox = rowCheckbox;
+          button = markButton;
+          break;
+        } catch (error) {
+          answers.push(`${tab} (${listLabel}): ${(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
+        }
       }
+      if (!row || !checkbox || !button) continue;
       await this.tickRow(checkbox, `indent "${indentRef}"`);
       if (action === 'Inwarded') {
         await this.clickAndAnswerRemarks(button, `Mark as ${action} of indent "${indentRef}"`, true);
@@ -1507,9 +1696,14 @@ export class IndentPage extends DealProBase {
    * ("Value date cannot be a past date"). Replace it with today's date (typed when the box is editable,
    * otherwise picked in the calendar) and check the box really holds it.
    */
-  private async setValueDateToToday(dateRow: Locator, frame: Frame, indentRef: string): Promise<void> {
+  private async setValueDateToToday(dateRow: Locator, frame: Frame, indentRef: string, daysAhead = 0): Promise<void> {
     const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    // daysAhead > 0: the next working day (the app can refuse today's date as "a past date", e.g. after a cut-off time).
     const now = new Date();
+    for (let added = 0; added < daysAhead;) {
+      now.setDate(now.getDate() + 1);
+      if (now.getDay() !== 0 && now.getDay() !== 6) added++;
+    }
     const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const parse = (text: string): Date | undefined => {
       const match = text.trim().match(/^(\d{1,2})[-/ ]([A-Za-z]{3})[A-Za-z]*[-/ ](\d{4})$/);
@@ -1518,7 +1712,11 @@ export class IndentPage extends DealProBase {
     };
     const input = dateRow.locator('input:not([type="hidden"])').first();
     const current = parse(await input.inputValue().catch(() => ''));
-    if (current && current >= startOfToday) return;
+    // Only a later date can be left as it is. A box that already shows today still gets today picked: a prefilled
+    // value is not always what the app validates ("Value date cannot be a past date" on submit), a picked one is.
+    const before = await input.inputValue().catch(() => '');
+    console.log(`${indentRef}: Mark as Delayed Value Date box shows "${before}".`);
+    if (current && current > startOfToday) return;
 
     const wanted = `${String(now.getDate()).padStart(2, '0')}-${months[now.getMonth()]}-${now.getFullYear()}`;
     if (await input.isEditable().catch(() => false)) {
@@ -1526,12 +1724,33 @@ export class IndentPage extends DealProBase {
       await input.press('Tab').catch(() => undefined);
     } else {
       const icon = dateRow.locator('img, a:has(img), input[type="image"]').first();
-      await this.pickDate(icon, frame, now.getDate());
+      let picked = false;
+      try {
+        await icon.click({ timeout: 5_000 });
+        // The calendar opens on the month of the date already in the box (the indent's own, e.g. November for an
+        // indent made on 30-Nov), so go to the current month first; the day number alone would pick it in that month.
+        await this.moveCalendarToMonth(frame, now);
+        await this.dayCell(frame, now.getDate()).click({ timeout: 4_000 });
+        picked = (await input.inputValue().catch(() => '')) === wanted;
+      } catch (error) {
+        console.log(`${indentRef}: the calendar did not take ${wanted} (${String(error).split('\n')[0].slice(0, 120)}); writing it into the box.`);
+      }
+      if (!picked) {
+        // The calendar has no usable cell for that day (or is not open): write the date into the read-only box and
+        // fire the events the page listens to.
+        await input.evaluate((element, value) => {
+          const box = element as HTMLInputElement;
+          box.removeAttribute('readonly');
+          box.value = value;
+          for (const type of ['input', 'change', 'blur']) box.dispatchEvent(new Event(type, { bubbles: true }));
+        }, wanted);
+      }
     }
     const after = await input.inputValue().catch(() => '');
+    console.log(`${indentRef}: Mark as Delayed Value Date set to "${after}".`);
     const parsed = parse(after);
     if (!parsed || parsed < startOfToday) {
-      throw new Error(`Could not set the Value Date of Mark as Delayed for "${indentRef}" to today (${wanted}); it shows "${after}".`);
+      throw new Error(`Could not set the Value Date of Mark as Delayed for "${indentRef}" to ${daysAhead ? 'the next working day' : 'today'} (${wanted}); it shows "${after}".`);
     }
   }
 
@@ -1555,8 +1774,13 @@ export class IndentPage extends DealProBase {
   ): Promise<void> {
     const popup = await this.openPopup(() => button.click(), `Mark as ${action} for "${indentRef}"`);
     let formFrame: Frame;
+    let dateFrame: Frame | undefined;
+    let dateRow: Locator | undefined;
+    let reselectExisting: (() => Promise<void>) | undefined; // picks the Existing Consignment Ref No again
     if (action === 'Delayed') {
-      const { frame: dateFrame, row: dateRow } = await this.markFormRow(popup, 'Value Date');
+      const dateForm = await this.markFormRow(popup, 'Value Date');
+      dateFrame = dateForm.frame;
+      dateRow = dateForm.row;
       const { row: locationRow } = await this.markFormRow(popup, 'Clearance Location');
       const location = await locationRow.locator('input').first().inputValue().catch(() => '');
       if (!location.trim()) {
@@ -1588,20 +1812,62 @@ export class IndentPage extends DealProBase {
           expect(offered.length, 'Existing Consignment Ref No list has no options yet').toBeGreaterThan(0);
         }).toPass({ timeout: 8_000, intervals: [250, 500, 1_000] }).catch(() => undefined);
         const own = details.consignmentRef;
-        const wanted = offered.find(option => option.text === own) ??
-          offered.find(option => own && option.text.includes(own)) ??
-          offered[0];
-        if (wanted) {
-          if (wanted.text !== own) {
-            console.log(`${indentRef}: "${own}" is not in the Existing Consignment list; using "${wanted.text}" (offered: ${offered.map(o => o.text).join(', ')}).`);
+        const rank = (list: { text: string; value: string }[]): { text: string; value: string }[] => [
+          ...list.filter(option => option.text === own),
+          ...list.filter(option => option.text !== own && own && option.text.includes(own)),
+          ...list.filter(option => option.text !== own && !(own && option.text.includes(own))),
+        ];
+        // The "new consignment" choice of the same radio group (what the form uses when no existing one fits).
+        const newConsignmentRadio = async (): Promise<Locator | undefined> => {
+          const name = await existingRadio.getAttribute('name').catch(() => null);
+          const others = existingRefField.row.locator('xpath=ancestor::table[1]')
+            .locator(`input[type="radio"]${name ? `[name="${name}"]` : ''}:not(:checked):not([disabled])`).first();
+          return (await others.count().catch(() => 0)) > 0 ? others : undefined;
+        };
+        // The app can refuse or clear a consignment (for example when its date does not match the new Value Date), and
+        // it then answers "Select Existing Consignment Ref No" on Submit while nothing is delayed. So every listed
+        // consignment is tried in turn (the indent's own first) and only one that really stays selected is used.
+        const pickExisting = async (): Promise<boolean> => {
+          const current = await readOptions().catch(() => offered);
+          for (const option of rank(current.length ? current : offered)) {
+            await existingRef.selectOption(option.value).catch(() => undefined);
+            await sleep(700); // give the page time to clear a pick it does not accept
+            if ((await existingRef.inputValue().catch(() => '')) === option.value) {
+              if (option.text !== own) {
+                console.log(`${indentRef}: "${own}" could not be kept selected in the Existing Consignment list; using "${option.text}" (offered: ${current.map(o => o.text).join(', ')}).`);
+              }
+              return true;
+            }
           }
-          await existingRef.selectOption(wanted.value);
+          return false;
+        };
+        const chooseConsignment = async (): Promise<void> => {
+          for (let attempt = 1; attempt <= 2; attempt++) {
+            if (await pickExisting()) return;
+            await sleep(1_000);
+          }
+          // None of the listed consignments stays selected: delay it as a new consignment instead.
+          const other = await newConsignmentRadio();
+          if (other) {
+            console.log(`${indentRef}: no Existing Consignment Ref No stays selected; delaying as a new consignment.`);
+            await other.check().catch(() => undefined);
+            return;
+          }
+          const html = (await existingRefField.row.locator('xpath=ancestor::table[1]').evaluate(el => el.outerHTML).catch(() => ''))
+            .replace(/\s+/g, ' ').slice(0, 1_500);
+          throw new Error(
+            `Mark as Delayed for "${indentRef}": no Existing Consignment Ref No stays selected (offered: ${offered.map(o => o.text).join(', ') || 'none'}) ` +
+            `and the form has no other consignment choice. Form HTML: ${html}`,
+          );
+        };
+        if (offered.length > 0) {
+          reselectExisting = chooseConsignment;
+          await chooseConsignment();
         } else {
           // Nothing to pick: delay it as a new consignment instead.
           console.log(`${indentRef}: the Existing Consignment list is empty; delaying as a new consignment.`);
-          const other = existingRefField.row.locator('xpath=ancestor::table[1]')
-            .locator('input[type="radio"][name="consignmentType"]:not([value="existing"]):not([disabled])').first();
-          if (await other.isVisible().catch(() => false)) await other.check().catch(() => undefined);
+          const other = await newConsignmentRadio();
+          if (other) await other.check().catch(() => undefined);
         }
       } else {
         console.log(`${indentRef}: "Existing Consignment Ref No" is disabled; delaying as a new consignment.`);
@@ -1615,7 +1881,24 @@ export class IndentPage extends DealProBase {
       await this.typeRemark(remarkField.row, details.remark);
     }
 
-    await this.submitMarkDialog(popup, formFrame, indentRef, action);
+    // "Value date cannot be a past date": the app can refuse today's date (e.g. after its daily cut-off time).
+    // The window stays open, so move the Value Date to the next working day and submit again (up to 3 times).
+    for (let daysAhead = 0; ; daysAhead++) {
+      try {
+        await this.submitMarkDialog(popup, formFrame, indentRef, action);
+        return;
+      } catch (error) {
+        if (/Select Existing Consignment/i.test(String(error)) && reselectExisting && !popup.isClosed() && daysAhead < 3) {
+          console.log(`${indentRef}: the app asked to select an Existing Consignment Ref No; selecting it again.`);
+          await reselectExisting();
+          continue;
+        }
+        const pastDate = /past date/i.test(String(error));
+        if (!pastDate || !dateRow || !dateFrame || popup.isClosed() || daysAhead >= 3) throw error;
+        console.log(`${indentRef}: the app refused the Value Date as a past date; trying the next working day.`);
+        await this.setValueDateToToday(dateRow, dateFrame, indentRef, daysAhead + 1);
+      }
+    }
   }
 
   /**
@@ -1641,7 +1924,7 @@ export class IndentPage extends DealProBase {
     const said: string[] = [];
     const onDialog = (dialog: Dialog): void => { said.push(dialog.message()); }; // the spec's handler clicks OK
     popup.on('dialog', onDialog);
-    const failure = /not |fail|error|invalid|required|mandatory|please|cannot|unable/i;
+    const failure = /not |fail|error|invalid|required|mandatory|please|cannot|unable|^\s*select\b/i;
     const success = /success|submitted|updated|saved|marked/i;
     const bodyText = async (): Promise<string> =>
       (await popup.locator('body').innerText({ timeout: 2_000 }).catch(() => '')).replace(/\s+/g, ' ').slice(0, 500);
@@ -1699,9 +1982,34 @@ export class IndentPage extends DealProBase {
     tabs: string[],
     waitFirstMs = 0,
   ): Promise<string> {
-    const tab = await this.findIndentIn(indentRef, tabs, /^\s*Pending Entries\s*$/i, waitFirstMs);
-    if (decision === 'authorize') await this.authorizeIndentRow(indentRef);
-    else await this.rejectIndentRow(indentRef);
+    const pending = /^\s*Pending Entries\s*$/i;
+    const tab = await this.findIndentIn(indentRef, tabs, pending, waitFirstMs);
+    if (decision === 'reject') {
+      await this.rejectIndentRow(indentRef);
+      await this.page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => undefined);
+      return tab;
+    }
+    try {
+      await this.authorizeIndentRow(indentRef);
+    } catch (error) {
+      if (!(error instanceof AuthorizeNotAppliedError)) throw error;
+      // The first tab listed the record but its Authorize did nothing (the app still says "success"). The same
+      // entry may be authorized from the other candidate tab (e.g. Indents Delayed): look there, once and quickly.
+      const tried: string[] = [];
+      for (const other of tabs.filter(candidate => candidate !== tab)) {
+        try {
+          await this.findIndentIn(indentRef, [other], pending, 0, true);
+          await this.authorizeIndentRow(indentRef);
+          console.log(`Authorize of "${indentRef}" did nothing in ${tab}; it worked from ${other}.`);
+          await this.page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => undefined);
+          return other;
+        } catch (fallbackError) {
+          if (!(fallbackError instanceof RecordNotFoundError || fallbackError instanceof AuthorizeNotAppliedError)) throw fallbackError;
+          tried.push(`${other}: ${fallbackError instanceof RecordNotFoundError ? 'not listed in Pending Entries' : 'Authorize did nothing'}`);
+        }
+      }
+      throw new AuthorizeNotAppliedError(`${error.message} | Other tabs tried: ${tried.join('; ') || 'none'}`);
+    }
     await this.page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => undefined);
     return tab;
   }
@@ -1721,24 +2029,32 @@ export class IndentPage extends DealProBase {
    * Do `verb` on a listed record: the control in its row when there is one, otherwise tick the row and use
    * the list's button of that name. Asks for / answers a remark when the app wants one.
    */
-  private async actOnRow(indentRef: string, verb: RegExp, verbText: string, what: string): Promise<string> {
+  private async actOnRow(
+    indentRef: string,
+    verb: RegExp,
+    verbText: string,
+    what: string,
+    expectSuccess = true, // false for actions that only show a confirm popup (Accept Rejection): no 15s wait for a success popup
+    doneAfter?: RegExp, // URL of the request that ends the action (Accept Rejection: acceptReject)
+  ): Promise<string> {
     const row = this.rowFor(this.tabList, indentRef);
     const control = this.rowControl(row, verb, verbText);
     if (await control.waitFor({ state: 'visible', timeout: 10_000 }).then(() => true, () => false)) {
-      return this.clickAndAnswerRemarks(control, what, true, row);
+      return this.clickAndAnswerRemarks(control, what, expectSuccess, row, doneAfter);
     }
     const checkbox = row.getByRole('checkbox').first();
     const button = this.tabList.getByRole('button', { name: new RegExp(`^\\s*${verbText}(\\s+Rejection)?\\s*$`, 'i') }).first();
     if (await checkbox.isVisible().catch(() => false) && await button.isVisible().catch(() => false)) {
       await this.tickRow(checkbox, `indent "${indentRef}"`);
-      return this.clickAndAnswerRemarks(button, what, true);
+      return this.clickAndAnswerRemarks(button, what, expectSuccess, undefined, doneAfter);
     }
     throw new RecordNotFoundError(`No ${verbText} control found for indent "${indentRef}".`);
   }
 
   /** Checker: Reject the (already searched) Pending Entry. */
   async rejectIndentRow(indentRef: string): Promise<string> {
-    return this.actOnRow(indentRef, /reject/i, 'Reject', `Reject of indent "${indentRef}"`);
+    // Reject shows no success popup: it is over once its own request has finished (no 15s idle wait).
+    return this.actOnRow(indentRef, /reject/i, 'Reject', `Reject of indent "${indentRef}"`, true, /[?&]method=reject(&|$)/i);
   }
 
   /**
@@ -1747,8 +2063,10 @@ export class IndentPage extends DealProBase {
    */
   async acceptRejection(indentRef: string, tabs: string[]): Promise<string> {
     const tab = await this.findIndentIn(indentRef, tabs, /^\s*Rejected Entries\s*$/i);
-    await this.actOnRow(indentRef, /accept/i, 'Accept', `Accept Rejection of indent "${indentRef}"`);
-    await this.page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => undefined);
+    // Accept Rejection only shows a confirm popup (no success message), so do not wait for one. DealPro polls the
+    // server every second, so 'networkidle' rarely settles: keep that wait short.
+    await this.actOnRow(indentRef, /accept/i, 'Accept', `Accept Rejection of indent "${indentRef}"`, false, /method=acceptReject/i);
+    await this.page.waitForLoadState('networkidle', { timeout: 3_000 }).catch(() => undefined);
     return tab;
   }
 
@@ -1805,6 +2123,12 @@ export class IndentPage extends DealProBase {
         }
         const hasOthers = rowTexts.some(text => !isRejected(text));
         await this.decideDealerQueueRows(isRejected, 'Reject');
+        // Submitting the reason is the rejection: when the indent has left the Dealer Queue, it is done.
+        const stillQueued = await this.readDealerQueueRowTexts().then(texts => texts.some(isRejected), () => false);
+        if (!stillQueued) {
+          console.log(`Dealer Queue: ${rejectRefs.join(', ')} left the queue after the Reject Reason was submitted.`);
+          return;
+        }
         if (hasOthers) await this.decideDealerQueueRows(text => !isRejected(text), 'Accept').catch(() => undefined);
 
         await (await refreshButton()).click();
@@ -1868,10 +2192,62 @@ export class IndentPage extends DealProBase {
       f => f.getByRole('button', { name: new RegExp(`^\\s*${button}\\s*$`, 'i') }),
       `Dealer Queue ${button} button`,
     )).click();
+    // Reject opens a "Reject Reason" layer (#rejectModal) that covers the page: the reason must be typed and
+    // submitted there, otherwise every later click (Refresh ...) is blocked by it.
+    if (button === 'Reject' && !(await this.answerRejectModal())) {
+      throw new Error('Dealer Queue Reject did not open the "Reject Reason" window, or it could not be submitted.');
+    }
     if (!(await confirmed)) await this.page.waitForLoadState('networkidle').catch(() => undefined);
     await this.page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => undefined);
     await this.readDealerQueueRowTexts().catch(() => undefined); // let the grid settle
     return count;
+  }
+
+  /**
+   * Fill the "Reject Reason" layer of the Dealer Queue and click ITS Submit (the grid has a Submit of its own).
+   * The layer (#rejectModal) may hold its textarea directly or in a frame of its own, so the box is looked for in every
+   * frame of every window, and the Submit used is the nearest one around that box.
+   */
+  private async answerRejectModal(timeout = 15_000): Promise<boolean> {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      for (const openPage of this.page.context().pages()) {
+        if (openPage.isClosed()) continue;
+        for (const frame of openPage.frames()) {
+          if (frame.isDetached()) continue;
+          const box = frame.locator('textarea:visible').first();
+          if (!(await box.isVisible().catch(() => false))) continue;
+          if (!(await box.fill(TEST_REMARK, { timeout: 3_000 }).then(() => true, () => false))) continue;
+          await box.dispatchEvent('keyup').catch(() => undefined);
+          await box.dispatchEvent('change').catch(() => undefined);
+          const aroundBox = box.locator(
+            'xpath=ancestor::*[.//input[contains(@value,"Submit")] or .//button[contains(normalize-space(.),"Submit")]][1]',
+          );
+          const submit = aroundBox.locator('input[value*="Submit" i], button:has-text("Submit")')
+            .filter({ visible: true })
+            .first()
+            .or(frame.locator('#rejectModal').locator('input[value*="Submit" i], button:has-text("Submit")').first());
+          await submit.click({ timeout: 5_000 });
+          await box.waitFor({ state: 'hidden', timeout: 10_000 }).catch(() => undefined);
+          return true;
+        }
+      }
+      await sleep(300);
+    }
+    // Say what the screen really holds, so the next fix is not a guess.
+    const seen: string[] = [];
+    for (const openPage of this.page.context().pages()) {
+      for (const frame of openPage.frames()) {
+        if (frame.isDetached()) continue;
+        const textareas = await frame.locator('textarea').count().catch(() => 0);
+        const modal = await frame.locator('#rejectModal').evaluateAll(
+          items => items.map(item => (item as HTMLElement).outerHTML.replace(/\s+/g, ' ').slice(0, 500)),
+        ).catch(() => [] as string[]);
+        if (textareas || modal.length) seen.push(`${frame.url().slice(-60)} textareas=${textareas} modal=${modal.join(' ')}`);
+      }
+    }
+    console.log(`Reject Reason window not usable. Frames: ${seen.join(' || ') || 'none with a textarea or #rejectModal'}`);
+    return false;
   }
 }
 
@@ -1985,15 +2361,29 @@ export class StockPage extends DealProBase {
     if (!CONSIGNMENT_REF.test(consignmentRef)) {
       throw new Error(`Destination Authorization-Indent requires a Consignment Ref No, received "${consignmentRef}".`);
     }
-    await this.openMenu('Transactions', 'Stock');
-    await this.content.locator('#destauthIndent').click();
-    const resultsFrame = await this.searchInTab(consignmentRef, 'Consignment');
-    const row = this.rowFor(resultsFrame, consignmentRef);
+    // Same lookup as authorizeDestination: use the list as it is first (the record is shown right away),
+    // and only search by Consignment Ref Number when it is not listed. Searching first returned
+    // "No Records Found" even though the row was in the list.
+    const resultsFrame = await this.findDestinationFrame(consignmentRef, 10_000);
+    const row = this.rowFor(resultsFrame, consignmentRef).filter({ visible: true }).first();
     const reject = row.locator('a').filter({ hasText: /^\s*Reject\b/i })
       .or(row.locator('a[title*="Reject" i], a:has(img[title*="Reject" i]), a:has(img[alt*="Reject" i])'))
       .first();
     await expect(reject, `No Reject link found for Consignment Ref No "${consignmentRef}".`).toBeVisible();
-    await this.clickAndAnswerRemarks(reject, `Destination rejection of "${consignmentRef}"`, true, row);
+    const report = await this.clickAndAnswerRemarks(reject, `Destination rejection of "${consignmentRef}"`, true, row);
+    // The app answers a refused Reject with an alert too, so "an action ran" is not "the consignment was rejected":
+    // only a success message counts (e.g. "Consignment Rejected Successfully").
+    const said = [...report.matchAll(/popup message: ([^;]+)/g)].map(match => match[1].trim());
+    if (!said.some(message => /success/i.test(message) && !/\bnot\b|cannot|unable|fail|error/i.test(message))) {
+      const hint = said.some(message => /value date/i.test(message))
+        ? ' The consignment\'s Value Date is later than today (Mark as Delayed moves it to the next working day when the app ' +
+          'refuses today as a past date, e.g. after its cut-off time), and the app only rejects a consignment whose Value Date ' +
+          'is today or earlier. Run this scenario earlier in the day.'
+        : '';
+      throw new Error(
+        `Destination rejection of "${consignmentRef}" was NOT done. App messages: ${said.join(' | ') || 'none'}.${hint}`,
+      );
+    }
   }
 
   async viewCnStockInHand(branch: string, ccy: string): Promise<void> {
