@@ -25,6 +25,11 @@ export class AuthorizeNotAppliedError extends Error {
   }
 }
 
+/** A page / frame that reloaded under a locator call ("Execution context was destroyed ...") : worth another look. */
+const isNavigationError = (error: unknown): boolean =>
+  /execution context was destroyed|most likely because of a navigation|frame was detached|frame got detached|navigat(ed|ion) (away|interrupted)/i
+    .test(String(error));
+
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -676,6 +681,16 @@ export class LoginPage extends DealProBase {
 /* ------------------------------------------------------------------ */
 
 export class IndentPage extends DealProBase {
+  /**
+   * Indents whose Mark as Delayed Value Date had to be moved past today (the app refused today as a past date).
+   * Static: the page object is recreated for every login, the indent's history must outlive it.
+   */
+  private static readonly shiftedValueDates = new Set<string>();
+
+  valueDateWasShifted(indentRef: string): boolean {
+    return IndentPage.shiftedValueDates.has(indentRef);
+  }
+
   async openTreasuryIndent(): Promise<void> {
     await this.openMenu('Indent Management', 'Treasury Indent');
   }
@@ -1441,30 +1456,36 @@ export class IndentPage extends DealProBase {
   }
 
   /** Read the Consignment Ref No from the matching row in Indents Inwarded. */
-  async lookupConsignmentRefFromInwarded(indentRef: string): Promise<string> {
+  /**
+   * The Consignment Ref No of an indent from the row it has in `tab`. The tab opens on its default list, which is
+   * not always the one holding the indent (e.g. Indents Inwarded keeps it under Authorized Entries once authorized),
+   * so the other lists of the tab are searched too before giving up.
+   */
+  private async consignmentRefFromTab(tab: string, indentRef: string): Promise<string> {
     await this.openTreasuryIndent();
-    await this.content.getByRole('link', { name: 'Indents Inwarded', exact: true }).click();
-    const inwardedFrame = await this.searchInTab(indentRef, 'Indent');
-    const row = this.rowFor(inwardedFrame, indentRef);
-    const text = await row.innerText();
+    let frame: Frame;
+    try {
+      await this.content.getByRole('link', { name: tab, exact: true }).click();
+      frame = await this.searchInTab(indentRef, 'Indent');
+    } catch (error) {
+      if (!(error instanceof RecordNotFoundError)) throw error;
+      await this.findIndentIn(indentRef, [tab]); // tries the unfiltered list and every other list of the tab
+      frame = await this.findFrame(fr => this.rowFor(fr, indentRef), `the ${tab} row of "${indentRef}"`, 15_000);
+    }
+    const text = await this.rowFor(frame, indentRef).innerText();
     const consignmentRef = text.match(CONSIGNMENT_REF)?.[0];
     if (!consignmentRef) {
-      throw new Error(`Indents Inwarded row for "${indentRef}" has no Consignment Ref No: ${text}`);
+      throw new Error(`${tab} row for "${indentRef}" has no Consignment Ref No: ${text}`);
     }
     return consignmentRef;
   }
 
+  async lookupConsignmentRefFromInwarded(indentRef: string): Promise<string> {
+    return this.consignmentRefFromTab('Indents Inwarded', indentRef);
+  }
+
   async lookupConsignmentRefFromAccepted(indentRef: string): Promise<string> {
-    await this.openTreasuryIndent();
-    await this.content.getByRole('link', { name: 'Indents Accepted', exact: true }).click();
-    const acceptedFrame = await this.searchInTab(indentRef, 'Indent');
-    const row = this.rowFor(acceptedFrame, indentRef);
-    const text = await row.innerText();
-    const consignmentRef = text.match(CONSIGNMENT_REF)?.[0];
-    if (!consignmentRef) {
-      throw new Error(`Indents Accepted row for "${indentRef}" has no Consignment Ref No: ${text}`);
-    }
-    return consignmentRef;
+    return this.consignmentRefFromTab('Indents Accepted', indentRef);
   }
 
   async openCustomClearanceList(): Promise<void> {
@@ -1498,12 +1519,24 @@ export class IndentPage extends DealProBase {
     if (!(await selector.waitFor({ state: 'attached', timeout: 15_000 }).then(() => true, () => false))) {
       throw new RecordNotFoundError(`This tab has no list selector, so no list matches ${label}.`);
     }
-    const options = await selector.locator('option').evaluateAll(items =>
-      items.map(item => ({
-        text: (item.textContent ?? '').replace(/\s+/g, ' ').trim(),
-        value: (item as HTMLOptionElement).value,
-      })),
-    );
+    // Opening a tab reloads its frame: read the options again when the page changed under the first read.
+    let options: Array<{ text: string; value: string }> = [];
+    for (let attempt = 1; ; attempt++) {
+      try {
+        options = await selector.locator('option').evaluateAll(items =>
+          items.map(item => ({
+            text: (item.textContent ?? '').replace(/\s+/g, ' ').trim(),
+            value: (item as HTMLOptionElement).value,
+          })),
+        );
+        break;
+      } catch (error) {
+        if (!isNavigationError(error) || attempt >= 4) throw error;
+        await this.page.waitForLoadState('load', { timeout: 10_000 }).catch(() => undefined);
+        await this.page.waitForLoadState('networkidle', { timeout: 5_000 }).catch(() => undefined);
+        await selector.waitFor({ state: 'attached', timeout: 10_000 }).catch(() => undefined);
+      }
+    }
     const wanted = options.find(option => label.test(option.text));
     if (!wanted) {
       throw new RecordNotFoundError(
@@ -1541,6 +1574,7 @@ export class IndentPage extends DealProBase {
       // search there is repeated until the record shows up or the time is over, and only then are the other
       // tabs tried (one short look each).
       const deadline = Date.now() + (index === 0 ? waitFirstMs : 0);
+      let reloads = 0;
       for (let tryNo = 1; ; tryNo++) {
         try {
           await this.openTab(tab);
@@ -1565,6 +1599,13 @@ export class IndentPage extends DealProBase {
             return tab;
           }
         } catch (error) {
+          // The tab's page reloaded while it was being read: open the tab and its list again (not "not found").
+          if (isNavigationError(error) && ++reloads <= 4) {
+            console.log(`"${indentRef}": ${tab} reloaded while it was being searched; opening it again (${reloads}).`);
+            await this.page.waitForLoadState('networkidle', { timeout: 5_000 }).catch(() => undefined);
+            await sleep(1_500);
+            continue;
+          }
           if (!(error instanceof RecordNotFoundError) || Date.now() >= deadline) {
             answers.push(`${tab}: ${(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
             break;
@@ -1896,6 +1937,7 @@ export class IndentPage extends DealProBase {
         const pastDate = /past date/i.test(String(error));
         if (!pastDate || !dateRow || !dateFrame || popup.isClosed() || daysAhead >= 3) throw error;
         console.log(`${indentRef}: the app refused the Value Date as a past date; trying the next working day.`);
+        IndentPage.shiftedValueDates.add(indentRef);
         await this.setValueDateToToday(dateRow, dateFrame, indentRef, daysAhead + 1);
       }
     }
@@ -2053,8 +2095,37 @@ export class IndentPage extends DealProBase {
 
   /** Checker: Reject the (already searched) Pending Entry. */
   async rejectIndentRow(indentRef: string): Promise<string> {
-    // Reject shows no success popup: it is over once its own request has finished (no 15s idle wait).
-    return this.actOnRow(indentRef, /reject/i, 'Reject', `Reject of indent "${indentRef}"`, true, /[?&]method=reject(&|$)/i);
+    const reports: string[] = [];
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const report = await this.actOnRow(
+        indentRef,
+        /reject/i,
+        'Reject',
+        `Reject of indent "${indentRef}"`,
+        true,
+        /[?&]method=reject(&|$)/i,
+      );
+      reports.push(`attempt ${attempt}: ${report.slice(0, 400)}`);
+
+      try {
+        await this.searchIndent(indentRef, true);
+      } catch (error) {
+        if (error instanceof RecordNotFoundError) return reports.join(' || ');
+        throw error;
+      }
+
+      if (!(await this.rowFor(this.tabList, indentRef).isVisible().catch(() => false))) {
+        return reports.join(' || ');
+      }
+      if (attempt < 3) {
+        console.log(`Reject of indent "${indentRef}" left it in Pending Entries (attempt ${attempt} of 3); retrying.`);
+      }
+    }
+
+    throw new Error(
+      `Indent "${indentRef}" is still in Pending Entries after 3 Reject attempts; it was NOT rejected ` +
+      `(${reports.join(' || ')}).`,
+    );
   }
 
   /**

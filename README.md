@@ -45,6 +45,20 @@ Do not use a Consignment Ref No in `START_INDENT_REFS`. For `creation`, scenario
 
 These workflows submit changes to DealPro records, including delayed and cancelled statuses. Use only authorized test records in a non-production environment.
 
+## Reports and diagnostics
+
+The Playwright configuration captures screenshots and videos and includes a custom TTA HTML reporter. Reports are written to local report directories and ignored by Git.
+
+New source hooks are included for RCA and flaky-test analysis, but AI analysis remains disabled until an approved provider is configured. No API key is required or assumed by the default configuration.
+
+## Project structure
+
+- `src/pages/`: Playwright page objects and workflow helpers.
+- `src/tests/`: Playwright test suites.
+- `src/testdata/`: CSV fixture data. Keep local fixture copies sanitized and separate from credentials.
+- `src/utils/`: Custom reporting and self-healing utilities.
+- `src/ai/`: Optional RCA and flaky-analysis integration hooks.
+
 ## Security
 
 - Never commit `.env`, passwords, tokens, customer/account data, or live workflow references.

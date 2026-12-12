@@ -841,13 +841,15 @@ test.describe('Treasury Indent workflow scenarios', () => {
           run.clearanceJustSubmitted = false;
           const optional = step.optional && !mustBePending;
           const tries = optional ? (run.pendingTab ? 2 : 1) : 3;
-          // What the maker just submitted waits in Pending Entries of the tab it was submitted in: look there
-          // first, and only then in the other candidate tabs.
-          const tabs = run.pendingTab
-            ? [run.pendingTab, ...step.tabs.filter(tab => tab !== run.pendingTab)]
-            : step.tabs;
+          // A submitted Custom Clearance form must be checked in Pending Entries, first in Indents In Process and
+          // then in Custom Clearance. Do not probe Authorized Entries for this handoff.
+          const tabs = mustBePending
+            ? [TAB.inProcess, TAB.clearance]
+            : run.pendingTab
+              ? [run.pendingTab, ...step.tabs.filter(tab => tab !== run.pendingTab)]
+              : step.tabs;
           // After a maker submit, wait in that tab's Pending Entries until the record is listed (up to 90s;
-          // 20s for follow-up authorizations that may have nothing pending) before looking in any other tab.
+          // 20s for follow-up authorizations that may well have nothing pending).
           const waitFirstMs = run.pendingTab ? (optional ? 20_000 : 90_000) : 0;
           for (let tryNo = 1; ; tryNo++) {
             try {
@@ -915,6 +917,17 @@ test.describe('Treasury Indent workflow scenarios', () => {
           throw new RecordNotFoundError(`${lastError instanceof Error ? lastError.message : String(lastError)}${detail}`);
         }
         case 'destination': {
+          // Mark as Delayed had to use a later Value Date (the app refused today's as "a past date"), and Destination
+          // Authorization-Indent only accepts a Value Date of today or earlier: it cannot succeed, so say so here
+          // instead of failing later with "No row found" / "Value Date must be less than or equal to current date".
+          if (indent.valueDateWasShifted(run.indentRef)) {
+            throw new Error(
+              `Destination Authorization-Indent cannot work for "${run.indentRef}": Mark as Delayed was refused today's ` +
+              `Value Date ("Value date cannot be a past date") and was saved with a later date, but the destination step ` +
+              `needs a Value Date less than or equal to the current date. Run this scenario when the app still accepts ` +
+              `today's date (earlier in the day) or ask for the app's Value Date cut-off.`,
+            );
+          }
           await useSession(creator);
           const consignment = await indent.lookupConsignmentRefFromInwarded(run.indentRef);
           run.consignmentRef = consignment;
